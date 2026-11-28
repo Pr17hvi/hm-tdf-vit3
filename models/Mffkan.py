@@ -86,19 +86,24 @@ class MffKan(nn.Module):
         # =========================
         self.de_dim = 128
 
+        # NOTE: B-spline bases are zero outside the grid range.  The inputs
+        # here are z-scored clinical indicators, so a [-1, 1] grid silently
+        # disabled the spline path for a sizeable fraction of samples.  Use a
+        # wider initial range and let ``update_kan_grids`` adapt it to the
+        # actual data distribution during training.
         self.DE = nn.Sequential(
             KAN_Linear(num_features, 32,
-                       grid_size=5, spline_order=3,
+                       grid_size=8, spline_order=3,
                        scale_noise=0.01, scale_base=1, scale_spline=1,
                        base_activation=nn.SiLU,
-                       grid_eps=0.02, grid_range=[-1, 1]),
+                       grid_eps=0.02, grid_range=[-4.0, 4.0]),
             nn.BatchNorm1d(32),
             nn.Dropout(drop_rate),
             KAN_Linear(32, 128,
-                       grid_size=5, spline_order=3,
+                       grid_size=8, spline_order=3,
                        scale_noise=0.01, scale_base=1, scale_spline=1,
                        base_activation=nn.SiLU,
-                       grid_eps=0.02, grid_range=[-1, 1])
+                       grid_eps=0.02, grid_range=[-4.0, 4.0])
         )
 
         # =========================
@@ -166,6 +171,55 @@ class MffKan(nn.Module):
             layer.regularization_loss(regularize_activation, regularize_entropy)
             for layer in self.kan_linears
         )
+
+    def update_kan_grids(self, f_p, max_samples=1024):
+        """Adapt the KAN spline grids to the indicator-feature distribution.
+
+        The B-spline bases of ``KANLinear`` are zero outside the grid range,
+        so a fixed range can silently disable the spline path for samples with
+        large (e.g. z-scored) feature values.  ``KANLinear.update_grid``
+        re-fits the grid to the observed data while preserving the current
+        function, which keeps the spline path active for the full
+        distribution.
+
+        Args:
+            f_p: Indicator features of shape (N, num_features).
+            max_samples: Maximum number of samples used to estimate the grid.
+        """
+        if len(self.kan_linears) == 0 or f_p.size(0) == 0:
+            return
+
+        device = next(self.parameters()).device
+        f_p = f_p.detach().to(device)
+
+        if f_p.size(0) > max_samples:
+            idx = torch.randperm(f_p.size(0), device=device)[:max_samples]
+            f_p = f_p[idx]
+
+        was_training = self.training
+        self.eval()
+
+        # Capture the input of every KAN layer (the second layer receives the
+        # BatchNorm + Dropout output, not the raw indicators).
+        captured = {}
+        hooks = []
+        try:
+            for i, layer in enumerate(self.kan_linears):
+                def _capture(module, inputs, idx=i):
+                    captured[idx] = inputs[0].detach()
+                hooks.append(layer.register_forward_pre_hook(_capture))
+
+            with torch.no_grad():
+                self.DE(f_p)
+        finally:
+            for hook in hooks:
+                hook.remove()
+            if was_training:
+                self.train()
+
+        for i, layer in enumerate(self.kan_linears):
+            if i in captured:
+                layer.update_grid(captured[i])
 
     def unfreeze_ie_layers(self, unfreeze_ratio=0.5):
         if not TIMM_AVAILABLE:

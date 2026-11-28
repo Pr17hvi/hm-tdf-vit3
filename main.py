@@ -105,6 +105,12 @@ def train(net, train_img_name, train_indicator, train_labels,
                                       lr_lambda=lambda epoch: adjust_learning_rate(epoch, warmup_factor, warmup_epochs))     
 
     net.train()
+
+    # Adapt the KAN spline grids to the training feature distribution before
+    # the first epoch.  The grids are refreshed periodically inside the loop.
+    net.update_kan_grids(train_indicator)
+    print("[INFO] Initialised KAN grids from the training features")
+
     for epoch in range(num_epochs):        
         print('Epoch: ',epoch, '  Batch Size = ', batch_size, f"  lr = {optimizer.param_groups[0]['lr']:.2e}")
         
@@ -146,6 +152,11 @@ def train(net, train_img_name, train_indicator, train_labels,
             optimizer.step()
         scheduler.step() # adjust learning rate
         print('train_loss = ', sum(train_ls_batch)/len(train_ls_batch))
+
+        # Refresh the KAN grids as the indicator representation evolves.
+        if (epoch + 1) % grid_update_interval == 0:
+            net.update_kan_grids(train_indicator)
+            print(f"[INFO] Updated KAN grids at epoch {epoch}")
 
 
     net.eval()
@@ -385,7 +396,7 @@ def k_fold(k, X_img, X_ind, Y_label, num_epochs,
         data = get_k_fold_data(k, i, indices, X_img, X_ind, Y_label)
         net = model.get_net(num_features, num_labels, drop_rate)
         # load rotation prediction trained params
-        rotate_pretrain_params = torch.load(pre_rorate_file)
+        rotate_pretrain_params = torch.load(pre_rorate_file, map_location=device)
         net.load_state_dict(rotate_pretrain_params, strict=False)
 
         metrics = train(net, *data, num_epochs, learning_rate,
@@ -432,19 +443,31 @@ from models import Mffkan as model # 1
 
 if __name__ == "__main__":
 
-    data_path = './Tongue-FLD/Indicator_and_Label.csv'
-    work_dir = './test_work_dir/'
-    img_dir = './Tongue-FLD/Tongue_Images/'
-    pre_rorate_file = './pre_rotate_params.params'
-    device = 'cuda'
+    # Environment overrides make the script usable on Kaggle/Colab and for
+    # quick local smoke tests without editing the source.
+    data_path = os.environ.get('HM_DATA_PATH', './Tongue-FLD/Indicator_and_Label.csv')
+    work_dir = os.environ.get('HM_WORK_DIR', './test_work_dir/')
+    img_dir = os.environ.get('HM_IMG_DIR', './Tongue-FLD/Tongue_Images/')
+    pre_rorate_file = os.environ.get('HM_PRE_ROTATE_FILE', './pre_rotate_params.params')
+    device = os.environ.get('HM_DEVICE', 'cuda' if torch.cuda.is_available() else 'cpu')
 
-    learning_rate = 0.001
-    weight_decay = 0.0001
-    batch_size = 60
-    images_per_gpu = 6 # 12 
-    drop_rate = 0.1
-    fold_num = 5
-    num_epochs = 50
+    learning_rate = float(os.environ.get('HM_LR', 0.001))
+    weight_decay = float(os.environ.get('HM_WEIGHT_DECAY', 0.0001))
+    batch_size = int(os.environ.get('HM_BATCH_SIZE', 60))
+    images_per_gpu = int(os.environ.get('HM_IMAGES_PER_GPU', 6)) # 12
+    drop_rate = float(os.environ.get('HM_DROP_RATE', 0.1))
+    fold_num = int(os.environ.get('HM_FOLD_NUM', 5))
+    num_epochs = int(os.environ.get('HM_NUM_EPOCHS', 50))
+    max_per_class = int(os.environ.get('HM_MAX_PER_CLASS', 0))  # 0 = use all data
+
+    # Reproducibility
+    seed = int(os.environ.get('HM_SEED', 42))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = True
 
     # # Define loss weights
     alpha = 0.5 # 0.75 # 0.25
@@ -469,11 +492,42 @@ if __name__ == "__main__":
     # Staged fine-tuning: unfreeze TinyViT layers after this epoch
     unfreeze_epoch = num_epochs // 2  # Unfreeze at midpoint (e.g., epoch 25 for 50 epochs)
 
+    # How often (in epochs) to adapt the KAN spline grids to the data
+    grid_update_interval = 10
+
     if not os.path.exists(work_dir):
         os.makedirs(work_dir)
     
     # load data
     all_data = pd.read_csv(data_path)
+
+    # Optional stratified subset for quick smoke tests (keeps all 3 classes).
+    if max_per_class > 0:
+        subset_parts = []
+        for _, group in all_data.groupby('FLD'):
+            subset_parts.append(group.sample(n=min(len(group), max_per_class), random_state=seed))
+        all_data = pd.concat(subset_parts, axis=0).reset_index(drop=True)
+        print(f"[INFO] Using at most {max_per_class} samples per class: {len(all_data)} total")
+
+    # =========================
+    # Clinical feature engineering
+    # =========================
+    # BMI, waist-to-height ratio (WHtR) and waist-to-hip ratio (WHR) are
+    # strong, well-known correlates of fatty liver disease.  Providing them
+    # explicitly gives the KAN indicator encoder a useful prior instead of
+    # forcing it to rediscover these ratios.
+    height_m = all_data['Height'] / 100.0
+    engineered_features = {
+        'BMI': all_data['Weight'] / (height_m ** 2),
+        'WHtR': all_data['Waist'] / all_data['Height'],
+        'WHR': all_data['Waist'] / all_data['Hipline'],
+    }
+    for name, values in engineered_features.items():
+        # Keep the label as the last column so the existing ``iloc[:, 1:-1]``
+        # and ``iloc[:, -1]`` slicing below still works.
+        values = values.replace([np.inf, -np.inf], np.nan)
+        all_data.insert(len(all_data.columns) - 1, name, values)
+
     # get images' name
     all_img_name = list(all_data.iloc[:,0])
     # get features
@@ -492,6 +546,7 @@ if __name__ == "__main__":
     # get the number of features and labels
     num_features = all_features.shape[1]
     num_labels = all_labels.shape[1]
+    print(f"[INFO] Indicator features (incl. BMI/WHtR/WHR): {num_features}")
 
     # calculate the number of mini-batches based on batch size and images per GPU
     mini_batch_num = batch_size/images_per_gpu
