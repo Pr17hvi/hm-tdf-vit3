@@ -237,7 +237,7 @@ if __name__ == "__main__":
     num_epochs = 20
     reg_loss_rate_active = 0.1
     reg_loss_rate_entropy = 0.1
-    image_shape = (448, 448) # (448, 448) # (224, 224)
+    image_shape = (224, 224) # match main.py / TinyViT input size
     device = 'cuda'
     
     if not os.path.exists(work_dir):
@@ -250,7 +250,20 @@ if __name__ == "__main__":
     rgb_std = torch.tensor([58.395, 57.12, 57.375])/255
     pad_val = [0, 0, 0]# images masked with dark
 
-    train_data = pd.read_csv(data_path).iloc[:num_images]
+    train_data = pd.read_csv(data_path).iloc[:num_images].copy()
+
+    # Keep the pretext encoder's input consistent with main.py so the
+    # pretrained KAN layer can be loaded into the downstream model.
+    height_m = train_data['Height'] / 100.0
+    engineered_features = {
+        'BMI': train_data['Weight'] / (height_m ** 2),
+        'WHtR': train_data['Waist'] / train_data['Height'],
+        'WHR': train_data['Waist'] / train_data['Hipline'],
+    }
+    for name, values in engineered_features.items():
+        values = values.replace([np.inf, -np.inf], np.nan)
+        train_data.insert(len(train_data.columns) - 1, name, values)
+
     # get images' name
     rotate_list = sorted(os.listdir(img_dir))  # Sort for consistency
     train_img_name = list(train_data.iloc[:,0])

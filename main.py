@@ -430,8 +430,19 @@ def k_fold(k, X_img, X_ind, Y_label, num_epochs,
         data = get_k_fold_data(k, i, indices, X_img, X_ind, Y_label)
         net = model.get_net(num_features, num_labels, drop_rate)
         # load rotation prediction trained params
+        # Keep only tensors whose names and shapes match this model.  The
+        # shipped file was trained with a different (CNNKAN) encoder, and
+        # rotate_pre_train.py builds a 1-class head, so a plain
+        # strict=False load can raise on size mismatches.
         rotate_pretrain_params = torch.load(pre_rorate_file, map_location=device)
-        net.load_state_dict(rotate_pretrain_params, strict=False)
+        model_state = net.state_dict()
+        compatible_params = {
+            k: v for k, v in rotate_pretrain_params.items()
+            if k in model_state and model_state[k].shape == v.shape
+        }
+        skipped = len(rotate_pretrain_params) - len(compatible_params)
+        net.load_state_dict(compatible_params, strict=False)
+        print(f"[INFO] Loaded {len(compatible_params)} pretext tensors, skipped {skipped}")
 
         metrics = train(net, *data, num_epochs, learning_rate,
                                    weight_decay, batch_size, i)
