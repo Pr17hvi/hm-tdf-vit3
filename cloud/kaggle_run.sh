@@ -46,8 +46,19 @@ fi
 cd "$REPO"
 log "commit $(git rev-parse --short HEAD) $(git log -1 --pretty=%s)"
 
-log "installing python requirements"
-python -m pip install -q -r requirements.txt 2>&1 | tail -n 3
+# The Kaggle image already ships torch / torchvision / timm / pandas /
+# sklearn / scipy / pillow.  Installing requirements.txt would also pull in
+# `d2l`, which pins an old numpy and triggers a multi-minute source build, so
+# only install what is actually missing.
+if python -c "import torch, torchvision, timm, pandas, numpy, sklearn, scipy, PIL" >/dev/null 2>&1; then
+    log "packages ok: $(python -c 'import torch, timm; print("torch", torch.__version__, "| timm", timm.__version__, "| cuda", torch.cuda.is_available(), torch.cuda.device_count())')"
+else
+    log "installing missing packages"
+    python -m pip install --no-input timm scikit-learn scipy pandas pillow \
+        > "$LOGDIR/pip.log" 2>&1 || { tail -n 20 "$LOGDIR/pip.log"; exit 1; }
+    python -c "import torch, torchvision, timm, pandas, numpy, sklearn, scipy, PIL" \
+        || { log "packages still missing, see $LOGDIR/pip.log"; exit 1; }
+fi
 
 # --------------------------------------------------------------- data
 cd "$REPO/Tongue-FLD"
