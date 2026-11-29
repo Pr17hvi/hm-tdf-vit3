@@ -12,8 +12,9 @@
 #
 # Knobs (env vars):
 #   HM_PER_CLASS=300      images per class kept (0 = use all 5717 images)
-#   HM_NUM_EPOCHS=50      epochs per fold
+#   HM_NUM_EPOCHS=50      epochs per fold for the main training
 #   HM_FOLD_NUM=5         number of folds
+#   HM_PRETRAIN_EPOCHS=5  epochs for the (single fold) rotation pretext
 #   HM_WORK_DIR=...       where checkpoints / loss CSVs are written
 #   HM_FORCE_PRETRAIN=1   redo the rotation pretext stage
 
@@ -26,6 +27,8 @@ REPO="$ROOT/hm-tdf-vit3"
 STAGE="${STAGE:-all}"
 PER_CLASS="${HM_PER_CLASS:-300}"
 PRETRAIN_IMAGES="${HM_PRETRAIN_IMAGES:-900}"
+PRETRAIN_FOLDS="${HM_PRETRAIN_FOLDS:-1}"
+PRETRAIN_EPOCHS="${HM_PRETRAIN_EPOCHS:-5}"
 NUM_EPOCHS="${HM_NUM_EPOCHS:-50}"
 FOLD_NUM="${HM_FOLD_NUM:-5}"
 WORK_DIR="${HM_WORK_DIR:-$ROOT/test_work_dir/}"
@@ -134,21 +137,28 @@ if [ ! -d "$ROT_DIR/0" ] || [ "$(ls "$ROT_DIR/0" | wc -l)" != "$IMG_COUNT" ]; th
 fi
 
 if [ ! -f "$PRETRAIN_FILE" ] || [ "${HM_FORCE_PRETRAIN:-0}" = "1" ]; then
-    log "rotation pretext training on $PRETRAIN_IMAGES images"
-    python - "$PRETRAIN_IMAGES" "$PRETRAIN_FILE" <<'PY'
+    log "rotation pretext: $PRETRAIN_FOLDS fold(s) x $PRETRAIN_EPOCHS epochs on $PRETRAIN_IMAGES images"
+    rm -f "$PRETRAIN_FILE"
+    python - "$PRETRAIN_IMAGES" "$PRETRAIN_FILE" "$PRETRAIN_FOLDS" "$PRETRAIN_EPOCHS" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-num, out = int(sys.argv[1]), sys.argv[2]
+num, out, folds, epochs = (int(sys.argv[1]), sys.argv[2],
+                           int(sys.argv[3]), int(sys.argv[4]))
 path = Path("rotate_pre_train.py")
 src = path.read_text()
 src = re.sub(r"^num_images\s*=\s*\d+.*$", f"num_images = {num}", src,
              count=1, flags=re.M)
+src = re.sub(r"^fold_num\s*=\s*\d+.*$", f"fold_num = {folds}", src,
+             count=1, flags=re.M)
+src = re.sub(r"^num_epochs\s*=\s*\d+.*$", f"num_epochs = {epochs}", src,
+             count=1, flags=re.M)
 src = re.sub(r"^pre_rorate_file_name\s*=\s*.*$", f"pre_rorate_file_name = {out!r}",
              src, count=1, flags=re.M)
 path.write_text(src)
-print("[kaggle-run] pretext:", num, "images ->", out)
+print("[kaggle-run] pretext:", num, "images,", folds, "folds,", epochs,
+      "epochs ->", out)
 PY
     PYTHONUNBUFFERED=1 python -u rotate_pre_train.py 2>&1 | tee "$LOGDIR/pretrain.log"
 fi
