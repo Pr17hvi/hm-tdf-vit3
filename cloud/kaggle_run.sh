@@ -129,7 +129,7 @@ if [ "$STAGE" = "smoke" ]; then
     log "smoke test: 2 folds x 2 epochs x 100 images/class"
     HM_FOLD_NUM=2 HM_NUM_EPOCHS=2 HM_MAX_PER_CLASS=100 \
         HM_WORK_DIR="$ROOT/smoke/" PYTHONUNBUFFERED=1 \
-        python -u main.py 2>&1 | tee "$LOGDIR/smoke.log"
+        python -u main.py 2>&1 | stdbuf -oL tee "$LOGDIR/smoke.log"
     log "smoke test finished"
     exit 0
 fi
@@ -169,7 +169,7 @@ path.write_text(src)
 print("[kaggle-run] pretext:", num, "images,", folds, "folds,", epochs,
       "epochs ->", out)
 PY
-    PYTHONUNBUFFERED=1 python -u rotate_pre_train.py 2>&1 | tee "$LOGDIR/pretrain.log"
+    PYTHONUNBUFFERED=1 python -u rotate_pre_train.py 2>&1 | stdbuf -oL tee "$LOGDIR/pretrain.log"
 fi
 
 if [ "$STAGE" = "prepare" ]; then
@@ -181,6 +181,6 @@ fi
 log "full training: $FOLD_NUM folds x $NUM_EPOCHS epochs -> $WORK_DIR"
 HM_FOLD_NUM="$FOLD_NUM" HM_NUM_EPOCHS="$NUM_EPOCHS" HM_WORK_DIR="$WORK_DIR" \
     HM_PRE_ROTATE_FILE="$PRETRAIN_FILE" PYTHONUNBUFFERED=1 \
-    python -u main.py 2>&1 | tee "$LOGDIR/train.log"
+    python -u main.py 2>&1 | stdbuf -oL tee "$LOGDIR/train.log"
 
 log "done. loss curves and checkpoints in $WORK_DIR"
