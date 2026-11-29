@@ -15,8 +15,15 @@
 #   HM_NUM_EPOCHS=50      epochs per fold for the main training
 #   HM_FOLD_NUM=5         number of folds
 #   HM_PRETRAIN_EPOCHS=5  epochs for the (single fold) rotation pretext
+#   HM_SKIP_PRETRAIN=1    skip the rotation pretext (default; see note below)
 #   HM_WORK_DIR=...       where checkpoints / loss CSVs are written
 #   HM_FORCE_PRETRAIN=1   redo the rotation pretext stage
+#
+# Note on the pretext stage: rotate_pre_train.py builds models/Mffkan_RotatePre,
+# whose image encoder is the legacy KAN-CNN.  main.py uses TinyViT, so the
+# pretext checkpoint contributes zero tensors to the downstream model (the
+# shipped checkpoint has always loaded 0 tensors too).  Training it costs
+# hours on a T4 for no benefit, so it is skipped unless HM_SKIP_PRETRAIN=0.
 
 set -euo pipefail
 
@@ -130,13 +137,15 @@ fi
 # --------------------------------------------------------------- rotations + pretext
 IMG_COUNT=$(ls "$REPO/Tongue-FLD/Tongue_Images" | wc -l)
 ROT_DIR="$REPO/Tongue-FLD/Tongue_Images_rotated"
-if [ ! -d "$ROT_DIR/0" ] || [ "$(ls "$ROT_DIR/0" | wc -l)" != "$IMG_COUNT" ]; then
+if [ "${HM_SKIP_PRETRAIN:-1}" = "1" ]; then
+    log "rotation pretext skipped (HM_SKIP_PRETRAIN=1)"
+elif [ ! -d "$ROT_DIR/0" ] || [ "$(ls "$ROT_DIR/0" | wc -l)" != "$IMG_COUNT" ]; then
     log "creating rotated copies (11 angles) for $IMG_COUNT images"
     rm -rf "$ROT_DIR"
     python random_rotate_images.py 2>&1 | tail -n 3
 fi
 
-if [ ! -f "$PRETRAIN_FILE" ] || [ "${HM_FORCE_PRETRAIN:-0}" = "1" ]; then
+if [ "${HM_SKIP_PRETRAIN:-1}" != "1" ] && { [ ! -f "$PRETRAIN_FILE" ] || [ "${HM_FORCE_PRETRAIN:-0}" = "1" ]; }; then
     log "rotation pretext: $PRETRAIN_FOLDS fold(s) x $PRETRAIN_EPOCHS epochs on $PRETRAIN_IMAGES images"
     rm -f "$PRETRAIN_FILE"
     python - "$PRETRAIN_IMAGES" "$PRETRAIN_FILE" "$PRETRAIN_FOLDS" "$PRETRAIN_EPOCHS" <<'PY'

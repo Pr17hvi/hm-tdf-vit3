@@ -434,15 +434,19 @@ def k_fold(k, X_img, X_ind, Y_label, num_epochs,
         # shipped file was trained with a different (CNNKAN) encoder, and
         # rotate_pre_train.py builds a 1-class head, so a plain
         # strict=False load can raise on size mismatches.
-        rotate_pretrain_params = torch.load(pre_rorate_file, map_location=device)
-        model_state = net.state_dict()
-        compatible_params = {
-            k: v for k, v in rotate_pretrain_params.items()
-            if k in model_state and model_state[k].shape == v.shape
-        }
-        skipped = len(rotate_pretrain_params) - len(compatible_params)
-        net.load_state_dict(compatible_params, strict=False)
-        print(f"[INFO] Loaded {len(compatible_params)} pretext tensors, skipped {skipped}")
+        if os.path.exists(pre_rorate_file):
+            rotate_pretrain_params = torch.load(pre_rorate_file, map_location=device)
+            model_state = net.state_dict()
+            compatible_params = {
+                k: v for k, v in rotate_pretrain_params.items()
+                if k in model_state and model_state[k].shape == v.shape
+            }
+            skipped = len(rotate_pretrain_params) - len(compatible_params)
+            net.load_state_dict(compatible_params, strict=False)
+            print(f"[INFO] Loaded {len(compatible_params)} pretext tensors, skipped {skipped}")
+        else:
+            print(f"[INFO] No rotation pretext checkpoint at {pre_rorate_file}; "
+                  "using the ImageNet-initialised encoder")
 
         metrics = train(net, *data, num_epochs, learning_rate,
                                    weight_decay, batch_size, i)
