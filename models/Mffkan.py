@@ -219,7 +219,10 @@ class MffKan(nn.Module):
 
         for i, layer in enumerate(self.kan_linears):
             if i in captured:
-                layer.update_grid(captured[i])
+                try:
+                    layer.update_grid(captured[i])
+                except Exception as exc:  # never let grid adaptation kill training
+                    print(f"[WARN] KAN grid update failed for layer {i}: {exc}")
 
     def unfreeze_ie_layers(self, unfreeze_ratio=0.5):
         if not TIMM_AVAILABLE:

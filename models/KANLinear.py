@@ -135,16 +135,23 @@ class KANLinear(torch.nn.Module):
             0, 1
         )  # (in_features, batch_size, grid_size + spline_order)
         B = y.transpose(0, 1)  # (in_features, batch_size, out_features)
+
+        # Solve on the CPU.  The CUDA "gels" path either raises LinAlgError on a
+        # rank-deficient spline basis (a wide grid leaves some bins without
+        # samples) or, on some driver builds, hangs forever.  These are tiny
+        # matrices (batch_size x (grid_size + spline_order)), so the copy costs
+        # nothing next to the risk of a wedged training run.
+        A_cpu = A.to("cpu")
+        B_cpu = B.to("cpu")
         try:
             solution = torch.linalg.lstsq(
-                A, B
+                A_cpu, B_cpu
             ).solution  # (in_features, grid_size + spline_order, out_features)
         except RuntimeError:
-            # A wide grid can leave some B-spline bins without samples, so the
-            # design matrix loses full rank and the CUDA "gels" driver refuses
-            # to solve it.  The minimum-norm (pseudo-inverse) solution is still
-            # well defined and is what LAPACK's "gelsy" driver would return.
-            solution = torch.linalg.pinv(A) @ B
+            # The minimum-norm (pseudo-inverse) solution is still well defined
+            # and is what LAPACK's "gelsy" driver would return.
+            solution = torch.linalg.pinv(A_cpu) @ B_cpu
+        solution = solution.to(A.device)
 
         result = solution.permute(
             2, 0, 1
