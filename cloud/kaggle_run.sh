@@ -6,7 +6,7 @@
 #
 # Stages:
 #   smoke    quick end-to-end check (2 folds, 2 epochs, 100 images/class)
-#   prepare  clone + install + extract + subset + rotated copies + rotation pretext
+#   prepare  clone + extract + subset + rotated copies + rotation pretext
 #   train    full training (assumes prepare already ran)
 #   all      prepare + train (default)
 #
@@ -30,10 +30,12 @@ NUM_EPOCHS="${HM_NUM_EPOCHS:-50}"
 FOLD_NUM="${HM_FOLD_NUM:-5}"
 WORK_DIR="${HM_WORK_DIR:-$ROOT/test_work_dir/}"
 LOGDIR="${HM_LOGDIR:-$ROOT/logs}"
+PRETRAIN_DIR="${HM_PRETRAIN_DIR:-$ROOT/pretrained}"
+PRETRAIN_FILE="$PRETRAIN_DIR/pre_rotate_params.params"
 
 log() { printf '[kaggle-run %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
-mkdir -p "$LOGDIR"
+mkdir -p "$LOGDIR" "$PRETRAIN_DIR"
 
 # --------------------------------------------------------------- code
 log "stage=$STAGE repo=$REPO branch=$BRANCH"
@@ -73,8 +75,20 @@ if [ ! -d Tongue_Images ]; then
 fi
 log "images on disk: $(ls Tongue_Images | wc -l)"
 
-if [ "$PER_CLASS" -gt 0 ] && [ ! -d Tongue_Images_FULL_BACKUP ]; then
-    log "reducing dataset to $PER_CLASS images per class"
+# Indicator_and_Label.csv is tracked by git, so the `git reset --hard` above
+# restores the full 5717-row file on every run.  Keep a pristine copy of both
+# the CSV and the images and rebuild the working subset every time, otherwise
+# the CSV and the image folder drift apart and the loaders die on missing files.
+if [ ! -d Tongue_Images_FULL_BACKUP ]; then
+    log "backing up the full image set"
+    cp -r Tongue_Images Tongue_Images_FULL_BACKUP
+fi
+if [ ! -f Indicator_and_Label_FULL_BACKUP.csv ]; then
+    cp Indicator_and_Label.csv Indicator_and_Label_FULL_BACKUP.csv
+fi
+
+if [ "$PER_CLASS" -gt 0 ]; then
+    log "rebuilding subset: $PER_CLASS images per class"
     python - "$PER_CLASS" <<'PY'
 import os
 import shutil
@@ -83,21 +97,18 @@ import sys
 import pandas as pd
 
 per_class = int(sys.argv[1])
-shutil.copytree("Tongue_Images", "Tongue_Images_FULL_BACKUP")
-shutil.copy("Indicator_and_Label.csv", "Indicator_and_Label_FULL_BACKUP.csv")
-
 df = pd.read_csv("Indicator_and_Label_FULL_BACKUP.csv")
 selected = df.groupby("FLD", group_keys=False).apply(
     lambda x: x.sample(n=min(per_class, len(x)), random_state=42))
-selected.to_csv("Indicator_and_Label.csv", index=False)
 
 shutil.rmtree("Tongue_Images", ignore_errors=True)
 os.makedirs("Tongue_Images", exist_ok=True)
 for name in selected["quesid"]:
     shutil.copy(os.path.join("Tongue_Images_FULL_BACKUP", name),
                 os.path.join("Tongue_Images", name))
-print("[kaggle-run] images:", len(os.listdir("Tongue_Images")),
-      "| rows:", len(selected))
+selected.to_csv("Indicator_and_Label.csv", index=False)
+print("[kaggle-run] subset images:", len(os.listdir("Tongue_Images")),
+      "| subset csv rows:", len(selected))
 PY
 fi
 
@@ -114,28 +125,32 @@ if [ "$STAGE" = "smoke" ]; then
 fi
 
 # --------------------------------------------------------------- rotations + pretext
-if [ ! -d "$REPO/Tongue-FLD/Tongue_Images_rotated/0" ]; then
-    log "creating rotated copies (11 angles)"
-    python random_rotate_images.py 2>&1 | tail -n 5
+IMG_COUNT=$(ls "$REPO/Tongue-FLD/Tongue_Images" | wc -l)
+ROT_DIR="$REPO/Tongue-FLD/Tongue_Images_rotated"
+if [ ! -d "$ROT_DIR/0" ] || [ "$(ls "$ROT_DIR/0" | wc -l)" != "$IMG_COUNT" ]; then
+    log "creating rotated copies (11 angles) for $IMG_COUNT images"
+    rm -rf "$ROT_DIR"
+    python random_rotate_images.py 2>&1 | tail -n 3
 fi
 
-if [ ! -f "$REPO/.pretrain_done" ] || [ "${HM_FORCE_PRETRAIN:-0}" = "1" ]; then
+if [ ! -f "$PRETRAIN_FILE" ] || [ "${HM_FORCE_PRETRAIN:-0}" = "1" ]; then
     log "rotation pretext training on $PRETRAIN_IMAGES images"
-    python - "$PRETRAIN_IMAGES" <<'PY'
+    python - "$PRETRAIN_IMAGES" "$PRETRAIN_FILE" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-num = int(sys.argv[1])
+num, out = int(sys.argv[1]), sys.argv[2]
 path = Path("rotate_pre_train.py")
 src = path.read_text()
-new = re.sub(r"^num_images\s*=\s*\d+.*$", f"num_images = {num}", src,
+src = re.sub(r"^num_images\s*=\s*\d+.*$", f"num_images = {num}", src,
              count=1, flags=re.M)
-path.write_text(new)
-print("[kaggle-run] rotate_pre_train num_images ->", num)
+src = re.sub(r"^pre_rorate_file_name\s*=\s*.*$", f"pre_rorate_file_name = {out!r}",
+             src, count=1, flags=re.M)
+path.write_text(src)
+print("[kaggle-run] pretext:", num, "images ->", out)
 PY
     PYTHONUNBUFFERED=1 python -u rotate_pre_train.py 2>&1 | tee "$LOGDIR/pretrain.log"
-    touch "$REPO/.pretrain_done"
 fi
 
 if [ "$STAGE" = "prepare" ]; then
@@ -146,6 +161,7 @@ fi
 # --------------------------------------------------------------- full training
 log "full training: $FOLD_NUM folds x $NUM_EPOCHS epochs -> $WORK_DIR"
 HM_FOLD_NUM="$FOLD_NUM" HM_NUM_EPOCHS="$NUM_EPOCHS" HM_WORK_DIR="$WORK_DIR" \
-    PYTHONUNBUFFERED=1 python -u main.py 2>&1 | tee "$LOGDIR/train.log"
+    HM_PRE_ROTATE_FILE="$PRETRAIN_FILE" PYTHONUNBUFFERED=1 \
+    python -u main.py 2>&1 | tee "$LOGDIR/train.log"
 
 log "done. loss curves and checkpoints in $WORK_DIR"
