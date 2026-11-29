@@ -135,9 +135,17 @@ class KANLinear(torch.nn.Module):
             0, 1
         )  # (in_features, batch_size, grid_size + spline_order)
         B = y.transpose(0, 1)  # (in_features, batch_size, out_features)
-        solution = torch.linalg.lstsq(
-            A, B
-        ).solution  # (in_features, grid_size + spline_order, out_features)
+        try:
+            solution = torch.linalg.lstsq(
+                A, B
+            ).solution  # (in_features, grid_size + spline_order, out_features)
+        except RuntimeError:
+            # A wide grid can leave some B-spline bins without samples, so the
+            # design matrix loses full rank and the CUDA "gels" driver refuses
+            # to solve it.  The minimum-norm (pseudo-inverse) solution is still
+            # well defined and is what LAPACK's "gelsy" driver would return.
+            solution = torch.linalg.pinv(A) @ B
+
         result = solution.permute(
             2, 0, 1
         )  # (out_features, in_features, grid_size + spline_order)
@@ -170,7 +178,11 @@ class KANLinear(torch.nn.Module):
     @torch.no_grad()
     def update_grid(self, x: torch.Tensor, margin=0.01):
         assert x.dim() == 2 and x.size(1) == self.in_features
+        # A single non-finite input would poison every spline coefficient.
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
         batch = x.size(0)
+        if batch < 2:
+            return
 
         splines = self.b_splines(x)  # (batch, in, coeff)
         splines = splines.permute(1, 0, 2)  # (in, batch, coeff)
